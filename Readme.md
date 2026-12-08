@@ -1,5 +1,7 @@
 # npd-node-replace v2
 
+**v1 用户**可以在旧版 README 中查看 NodeIssueReport（NIR）在节点重启和替换时的状态转换图。升级到 v2 时，需要将 ConfigMap 中的事件次数阈值转换为 `ToleranceConfig` 中的事件分数和处理策略。[旧版 README 与 NIR 状态转换图](https://github.com/normalzzz/npd-node-replace/blob/d5cbb299843618a3aadd760f8095aa8a411d152d/Readme.md#nodeissuereport-生命周期) · [版本差异](./docs/v1-vs-v2.md) · [升级步骤](./Readme-v2.md#从-v1-升级到-v2)
+
 npd-node-replace 用于 Amazon EKS 的 ASG 托管节点组。它监听 Node Problem Detector（NPD）上报的事件和 Kubernetes 节点的 Ready 状态，把异常记录在 `NodeIssueReport` 中。集群管理员可以按节点组配置自动重启、替换或 SNS 告警。控制器跳过 Karpenter 和 Fargate 节点。
 
 ## 什么时候会处理节点
@@ -64,7 +66,3 @@ kubectl logs -n npd-system deployment/npd-node-replace-v2
 `ToleranceConfig` 是集群级资源，`nodeLabel` 按一个 `key=value` 标签匹配节点。`NodeIssueReport` 按节点记录问题，可查看 `spec.scoreInBucket`、`spec.action` 和 `spec.phase` 了解触发原因和处理进度。配置自动重启或替换前，请确认其他节点有容量接收被驱逐的 Pod，并检查 PodDisruptionBudget，尤其是 CoreDNS 的副本分布。
 
 [v2 完整使用说明](./Readme-v2.md) · [多节点组策略示例](./examples/toleranceconfig-sample.yaml) · [NPD 事件列表](./npd-events-summary.md) · [Prometheus 指标](./Readme-v2.md#prometheus-metrics) · [项目免责声明](./DISCLAIMER.md)
-
-## 从 v1 迁移
-
-v1 使用 ConfigMap 配置事件次数阈值。升级到 v2 时，需要将这些规则转换成 `ToleranceConfig` 中的事件分数和处理策略。[版本差异](./docs/v1-vs-v2.md) · [升级步骤](./Readme-v2.md#从-v1-升级到-v2)
