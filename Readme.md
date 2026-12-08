@@ -1,262 +1,70 @@
-重要：**npd-node-replace-v2 版本已经发布，支持多种 Eventes 的综合评估以及 escalation 操作等新功能，详见 [Readme-v2.md](./Readme-v2.md)** 
+# npd-node-replace v2
 
-# 简介
-npd-node-replace 组件用于缓解当前 Amazon EKS 在中国区EKS 集群中的问题节点无法被及时处理的痛点
-推荐使用当前版本为 v0.1.3 （https://github.com/normalzzz/npd-node-replace/releases/tag/npd-node-replace-0.1.3）
+npd-node-replace 用于 Amazon EKS 的 ASG 托管节点组。它监听 Node Problem Detector（NPD）上报的事件和 Kubernetes 节点的 Ready 状态，把异常记录在 `NodeIssueReport` 中。集群管理员可以按节点组配置自动重启、替换或 SNS 告警。控制器跳过 Karpenter 和 Fargate 节点。
 
-**npd-node-replace-v2 版本的最新版本为 v2.0.3, Release 详见： https://github.com/normalzzz/npd-node-replace/releases/tag/npd-node-replace-v2-2.0.3**
+## 什么时候会处理节点
 
+| 触发条件 | 控制器行为 |
+| --- | --- |
+| NPD 上报事件 | 按匹配的 `ToleranceConfig` 为事件计分。时间窗口内的总分达到 `bucketSize` 时，触发配置的 `action`，可选 `reboot`、`replace` 或 `paging`（仅告警）。冷却期内再次达到阈值时，可通过 `escalateOperation` 升级处理。 |
+| 节点从 Ready 变为 NotReady 或 Unknown | 先记录状态，等待宽限期后复查。复查时已恢复 Ready 就结束本次检查。节点仍异常且没有正在执行的操作时，控制器评估是否替换。Helm Chart 默认等待 5 分钟，可通过 `npdNodeReplace.env.nodeDoubleCheckGraceTime` 调整。 |
 
-npd-node-replace 的主要功能如下：
-1. 侦听来自 npd 的关于节点问题的报告事件
-2. 将节点的问题事件记录在 NodeIssueReport 中
-3. 根据用户配置的 [Tolerance 配置](https://github.com/normalzzz/npd-node-replace/blob/main/pkg/config/tolerance.json) 进行节点的自动替换或重启
-4. 通知集群 Admin 节点上发生的历史问题事件
-5. 监控节点状态，当节点状态为 NotReady 时，进行节点替换，（节点的替换操作依赖于针对节点的两次状态检查，在节点状态由 Ready 变为 Notready 三分钟之后，会再次检查节点的状态，若节点状态仍为 Notready，则会进行节点替换，若节点状态变为 Ready ，则认为节点正常）
-6. 当前 npd-node-replace 组件处于 pre release 阶段，为了集群稳定性，默认情况下不会对节点处理，只有在节点上拥有  "npd-node-replace-enabled=true"  才会对节点进行处理，否则只对节点进行问题监控和收集报告 `kubectl label nodes <node name> npd-node-replace-enabled=true` (v0.1.1 版本为黑名单机制，标签为 npd-node-replace-disabled=true， 在 v0.1.2 版本推出修改)
-7. 代码结构详解：https://deepwiki.com/normalzzz/npd-node-replace
+**使用 v2.0.3 时请留意未匹配策略的节点。** 在这个版本中，复查时仍异常的节点即使没有匹配的策略，也可能进入替换流程。从提交 `d5cbb29` 起，未匹配策略或匹配到 `allowOperation: false` 时，控制器保留报告并发送 SNS 告警。只有匹配到 `allowOperation: true` 时才允许自动替换，且仍受该策略的 `dryRun` 和 `maxConcurrentActions` 控制。[变更记录](https://github.com/normalzzz/npd-node-replace/commit/d5cbb29)
 
-## **重要**（使用之前请重点阅读）
-- npd-node-replace 组件仅侦听 EKS 托管节点组中节点的事件， 不会处理 Karpenter 节点问题
-- npd-node-replace 组件属于个人项目，并不属于 Amazon Web Service 中国区，如果遇到问题请提交 [Issue](https://github.com/normalzzz/npd-node-replace/issues), issue 会被及时处理
-- npd-node-replace 组件当前仍处于测试开发阶段，请在详尽的测试和考虑之后使用在 EKS 集群中。
-- 请将 npd-node-replace 组件部署在 fargate 计算资源上，关于[如何在 EKS 使用 fargate 可以参考文档](https://docs.amazonaws.cn/eks/latest/userguide/fargate-getting-started.html)
-- npd-node-replace 组件的 reboot 和 replace 组件都会进行节点 drain 操作，若发现 Pod 驱逐失败的问题，请检查集群中 [PDB 配置](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)，例如 coredns pod 组件存在 PDB 配置若您集群的 coredns pod 都处于同一节点上，推荐使用  "npd-node-replace-disabled=true" 标签来对该节点禁用 npd-node-replace 组件的 replace 和 reboot 操作，
-- 关于 coredns pod 的配置，在测试环境中发现了已知问题：
-  1. 当 coredns 组件被 PDB 保护（默认 MaxUnavailable=1 ）但是其余节点没有容量调度 Coredns pod，则会造成 coredns pod 的调度失败， reboot 或者 replace 操作之前的 drain 操作会失败，导致整个 reboot 和 replace 流程停滞
-  2. 当 coredns 组件均分布于同一节点，同时为了成功驱逐 coredns pod，您手动修改了 coredns PDB 配置，导致 coredns pod 都被驱逐，但是当其余节点都没有容量运行新的 coredns pod 时，会造成集群中的域名解析服务 kube-dns 不可用，导致整个集群的问题。
-  3. 故推荐当 coredns pod 都处于同一节点，同时集群中存在资源紧张问题的时候，请使用 "npd-node-replace-disabled=true" 标签为该节点禁用 npd-node-replace 组件，防止集群问题。
-- 节点 Reboot 期间，kubelet 无法向 API server 汇报状态，节点状态可能会转变为 NotReady ( API server 参数 --node-monitor-grace-period 配置) ，该节点状态改变会被本组件的 node controller 捕获到，并创建出新的 NodeIssueReport 资源用于记录。如果在超过 grace time， 节点状态 double check 的时候，节点仍未转变为 Ready 状态，则节点会被替换。这种情况是我们不希望的。 
-故使用 npd-node-replace 组件之前，需要对节点重启所需的时间进行估计，并通过 values.yaml 中的 nodeDoubleCheckGraceTime 参数进行调整。或直接调整模板 [npd-node-replace-deployment.yaml](https://github.com/normalzzz/npd-node-replace/blob/main/deploy/npd-node-replace-deployment.yaml) 中 Deployment.spec.template.spec.containers 中定义的环境变量 NODE_DOULBE_CHECK_GRACE_TIME 的值（以分钟为单位），如下为示例：
+## 使用 Helm 部署
 
-```
-        - name: NODE_DOULBE_CHECK_GRACE_TIME
-          value: "5"   # the grace time for double check before replacing node, in minutes, default is 3 minutes
-```
+先在目标节点上部署 NPD，并准备好 SNS Topic 和控制器使用的 IAM 角色。下面的示例通过 IRSA 授权，由 Helm 创建 `npd-node-replace-sa`。IAM 角色的信任策略需对应部署命名空间和这个 ServiceAccount。建议将控制器部署在 Fargate 上，使其在工作节点重启或替换时仍能运行。[NPD 安装说明](https://github.com/kubernetes/node-problem-detector#installation) · [IAM 权限配置](./Readme-v2.md#iam-权限配置)
 
-## 整体架构：
-![structure](./npd-node-replace-workflow.png)
+将下面的内容保存为 `values.yaml`，替换区域、SNS Topic ARN、IAM 角色 ARN 和节点组名称。示例中，`general-compute` 节点组在 45 分钟内累计 80 分即告警。该组设置了 `allowOperation: false`，可用来观察哪些事件会触发策略。
 
-## NodeIssueReport 生命周期：
-### Node Replace:
-
-![nodeissuereportlifecycleforreplaceaction](./NodeIssueReportLifecycle.png)
-
-### Node Replace:
-
-![nodeissuereportlifecycleforrebootaction](./node-reboot-workflow.png)
-## 镜像构建：
-您可以使用如下命令进行镜像构建，并将镜像推送到镜像仓库，例如 [Amazon ECR](https://docs.amazonaws.cn/AmazonECR/latest/userguide/docker-push-ecr-image.html) 
-```bash
-docker build -t npd-node-replace .
-```
-对于中国区用户，可以使用如下命令：
-```bash
-docker build -t npd-node-replace -f ./Dockerfile_cn .
-```
-
-## Node controller 控制节点生命周期（Action: replace）：
-1. 当节点状态从 Ready 转变为 Unknown 或 NotReady 时，会被 Node controller 捕获到节点状态的改变，
-2. 为了防止节点抖动造成节点频繁被替换，使用 delayworkqueue 引入 double check 机制，在节点被发现状态转变为 NotReady 或者 Unknown 时候，会首先记录下来，并在 grace time （当前为 3 min）之后，再次检查节点状态，如果节点状态转为 Ready ，则 NotReady 消除记录，认为节点正常， 如果节点状态在第二次检查时，仍然为 NotReady，则对节点替换。
-3. 当前已经发现的限制： 如果同一节点在 grace time 之内，状态在 NotReady 和 Ready 状态反复变换，仅会以第一次状态转为 NotReady 的时间作为基准，在 grace time 之后再次检查节点转台，grace time 内由于节点状态转变而反复触发的 Node Update 不会在 grace time 之后再次进行节点状态检查（delayingworkqueue 原生的去重机制）。
-4. **重要**：节点 Reboot 期间，kubelet 无法向 API server 汇报状态，节点状态可能会转变为 NotReady ( API server 参数 --node-monitor-grace-period 配置) ，该节点状态改变会被本组件的 node controller 捕获到，并创建出新的 NodeIssueReport 资源用于记录。如果在超过 grace time， 节点状态 double check 的时候，节点仍未转变为 Ready 状态，则节点会被替换。这种情况是我们不希望的。 
-故使用 npd-node-replace 组件之前，需要对节点重启所需的时间进行估计，并通过 values.yaml 中的 nodeDoubleCheckGraceTime 参数进行调整。或直接调整模板 [npd-node-replace-deployment.yaml](https://github.com/normalzzz/npd-node-replace/blob/main/deploy/npd-node-replace-deployment.yaml) 中 Deployment.spec.template.spec.containers 中定义的环境变量 NODE_DOULBE_CHECK_GRACE_TIME 的值（以分钟为单位），如下为示例：
-
-```
-        - name: NODE_DOULBE_CHECK_GRACE_TIME
-          value: "5"   # the grace time for double check before replacing node, in minutes, default is 3 minutes
-```
-
-# 部署
-**npd-node-place 依赖 node-problem-detector 组件侦听事件，请先部署 [node-problem-detector](https://github.com/kubernetes/node-problem-detector?tab=readme-ov-file#installation)**
-
-npd-node-replace 镜像维护在 Dockerhub，需要首先将镜像拉取并推送到中国区 Amazon ECR，在访问海外资源状况良好的集群运行如下命令：
-```bash
-## 拉取 Docker 镜像：
-docker pull zxxxxzz/npd-node-replace:latest
-
-## 为镜像制作标签：
-docker tag zxxxxzz/npd-node-replace:latest <account id>.dkr.ecr.<region id>.amazonaws.com.cn/<repository name>:latest
-
-## 推送到 ECR：
-aws ecr get-login-password --region <region id> | docker login --username AWS --password-stdin <account id>.dkr.ecr.<region id>.amazonaws.com.cn
-docker push <account id>.dkr.ecr.<region id>.amazonaws.com.cn/<repository name>:latest
-```
-
-
-## Tolerance 配置：
-Tolerance 配置中可以配置对于某些问题发生问题的容忍次数，示例配置：
-```json
-{
-  "tolerancecollection": {
-    "OOMKill": {
-      "times": 2,
-      "action": "reboot",
-      "timewindowinminutes": 30
-    },
-    "KernelHang": {
-      "times": 3,
-      "action": "replace",
-      "timewindowinminutes": 60
-    }
-  }
-}
-```
-使用该配置，可以实现在30分钟内触发两次 OOMKill 事件之后重启节点，在60分钟内触发三次 KernelOops 事件之后，替换节点。
-由于事件为 Node Problem Detector 组件发出，关于所有支持的事件类型，可以参考 [Node Problem Detector config](https://github.com/kubernetes/node-problem-detector/tree/master/config)
-Tolerance 配置字段解释：
-```json
-"tolerancecollection": {
-    "OOMKill": {  // 事件类型
-      "times": 2,  // 在指定窗口期内发生的次数
-      "action": "reboot",  // 对于某种事件类型发生次数超过阈值时，应该采取的操作
-      "timewindowinminutes": 30  // 时间窗口大小
-    },
-```
-
-根据您的 Tolerance 配置需要修改 [tolerance configmap](https://github.com/normalzzz/npd-node-replace/blob/main/deploy/tolerance-configmap.yaml)
-
-
-### IAM 权限配置：
-npd-node-replace 组件需要结合 Amazon EC2、Amazon Autoscaling group 、Amazon SNS 服务，您需要为其配置权限。 
-建议通过 [IRSA](https://docs.amazonaws.cn/eks/latest/userguide/iam-roles-for-service-accounts.html) 的方式为 npd-node-replace pod 赋予 Amazon Web Services 权限。
-修改 sevice account 配置清单，添加与 IAM role 的关联，如下，您需要将  <irsa iam role arn> 部分替换为 IRSA role arn。
-```
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  annotations:
-    eks.amazonaws.com/role-arn: <irsa iam role arn>
-  creationTimestamp: null
-  name: npd-node-replace-sa
-  namespace: kube-system
-```
-创建 IAM 策略，IAM role 最小权限如下：
-```json
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Sid": "Statement1",
-            "Effect": "Allow",
-            "Action": [
-                "ec2:RebootInstances",
-                "ec2:DescribeInstances",
-                "autoscaling:DetachInstances",
-                "sns:Publish"
-            ],
-            "Resource": [
-                "*"
-            ]
-        }
-    ]
-}
-```
-使用 eksctl 创建 IAM role 和 serviceaccount
-```bash
-eksctl create iamserviceaccount \
-    --cluster=<cluster name> \
-    --namespace=<fargate namespace> \
-    --name=npd-node-replace-sa \
-    --attach-policy-arn=arn:aws-cn:iam::<account id>:policy/NPDNodeReplacePolicy \
-    --override-existing-serviceaccounts \
-    --region <region> \
-    --approve
-```
-
-
-IRSA 的创建方式您可以参考： https://docs.amazonaws.cn/eks/latest/userguide/iam-roles-for-service-accounts.html
-
-### 部署模板：
-npd-node-replace-deployment.yaml 配置：
-#### 环境变量配置：
-在 [npd-node-replace-deployment.yaml](https://github.com/normalzzz/npd-node-replace/blob/main/deploy/npd-node-replace-deployment.yaml) 中您需要在 Deployment.spec.template.spec.env 的如下环境变量中添加 SNS Topic ARN:
 ```yaml
-        - name: SNS_TOPIC_ARN
-          value: <amazon sns topic arn>
-```
-
-#### image url 配置：
-需要在如下 Deployment.spec.template.containers["npd-node-replace"].image 部分替换为您之前创建的容器镜像 URL：
-```yaml
-      containers:
-      - image: <image_url>
-        name: npd-node-replace
-```
-1. 部署 CRD：
-```bash
-kubectl apply -f config/crd/nodeissuereporter.xingzhan.io_nodeissuereports.yaml
-```
-2. 使用 kubectl apply 模板：
-```bash
-kubectl apply -f deploy/npd-node-replace-clusterrole.yaml
-kubectl apply -f deploy/npd-node-replace-clusterrolebinding.yaml
-kubectl apply -f deploy/npd-node-replace-sa.yaml
-kubectl apply -f deploy/tolerance-configmap.yaml
-kubectl apply -f deploy/npd-node-replace-deployment.yaml
-```
-### Helm 部署
-添加 helm chart repo：
-```
-helm repo add <alia> https://normalzzz.github.io/npd-node-replace/
-```
-
-更新 values.yaml，
-- snsTopicArn 部分为您的 SNS Topic ARN，用于接收 npd-node-replace 发布的message，通知管理员
-- repository 为您用于存储 npd-node-replace 容器镜像的 ECR repository 链接
-- 第一步中用于 IRSA 授权的 IAM role arn，若您希望使用不同的 IAM role，可以更改该值
-- toleranceJson 为您的 Tolerance 配置，该配置仅为示例，您需要根据自己的需求进行更改，关于 Tolerance 配置可以参考[5]
-```yaml
-kubernetesClusterDomain: cluster.local
 npdNodeReplace:
-  npdNodeReplace:
-    env:
-      snsTopicArn: <sns topic arn>
-      nodeDoubleCheckGraceTime: 15
-    image:
-      repository: <account id>.dkr.ecr.<region id>.amazonaws.com.cn/<repository name>
-      tag: latest
-    imagePullPolicy: Always
-  replicas: 1
+  env:
+    awsRegion: "<region>"
+    snsTopicArn: "<sns-topic-arn>"
+
 sa:
   serviceAccount:
-    create: false
+    create: true
     annotations:
-      eks.amazonaws.com/role-arn: <IRSA IAM role arn>
+      eks.amazonaws.com/role-arn: "<iam-role-arn>"
+
 toleranceConfig:
-  toleranceJson: |-
-    {
-      "tolerancecollection": {
-        "OOMKilling": {
-          "times": 2,
-          "action": "reboot",
-          "timewindowinminutes": 30
-        },
-        "KernelOops": {
-          "times": 3,
-          "action": "replace",
-          "timewindowinminutes": 60
-        }
-      }
-    }
+  create: true
+  configs:
+    - nodeLabel: "eks.amazonaws.com/nodegroup=general-compute"
+      allowOperation: false
+      bucketSize: 80
+      eventWindowInMinutes: 45
+      action: reboot
+      eventScores:
+        - eventName: OOMKilling
+          score: 20
+        - eventName: KernelOops
+          score: 40
 ```
-部署 helm chart，其中 --set serviceAccount.create=false 选项代表不再创建 service account 资源，service account 在第一步 IAM 配置中已经创建。
+
+以下命令安装发布版 Chart。将 `npd-system` 换成 IAM 信任策略和 Fargate Profile 对应的命名空间。Chart 默认使用配套的镜像。自行构建镜像时，可在 `values.yaml` 中通过 `npdNodeReplace.image.repository` 和 `npdNodeReplace.image.tag` 指定包含该提交的镜像。[镜像构建说明](./Readme-v2.md#镜像构建)
+
 ```bash
-helm install <release name> <alias>/npd-node-replace --namespace <fargate namespace> -f values.yaml 
+helm repo add npd https://normalzzz.github.io/npd-node-replace/
+helm repo update
+helm upgrade --install npd-node-replace-v2 npd/npd-node-replace-v2 \
+  --namespace npd-system --create-namespace -f values.yaml
 ```
 
+## 查看策略和处理结果
 
-# 测试：
-可以使用如下方式注入实例系统问题：
-OOMKilling 问题模拟：
 ```bash
-echo "Killed process 1234 (myapp) total-vm:102400kB, anon-rss:51200kB, file-rss:2048kB" | sudo tee /dev/kmsg
+kubectl get toleranceconfigs
+kubectl get nodeissuereports -A
+kubectl logs -n npd-system deployment/npd-node-replace-v2
 ```
 
-KernelOops 问题模拟：
-```bash
-echo "<1>BUG: unable to handle kernel NULL pointer dereference at 0x00000000" | sudo tee /dev/kmsg
-echo "<1>divide error: 0000 [#1] SMP" | sudo tee /dev/kmsg
-```
+`ToleranceConfig` 是集群级资源，`nodeLabel` 按一个 `key=value` 标签匹配节点。`NodeIssueReport` 按节点记录问题，可查看 `spec.scoreInBucket`、`spec.action` 和 `spec.phase` 了解触发原因和处理进度。配置自动重启或替换前，请确认其他节点有容量接收被驱逐的 Pod，并检查 PodDisruptionBudget，尤其是 CoreDNS 的副本分布。
 
-根据仓库中的[示例配置](https://github.com/normalzzz/npd-node-replace/blob/main/deploy/tolerance-configmap.yaml)，在使用上述方式触发两次 OOMKilling 事件之后，会发生节点重启。 触发三次 KernelOops 事件之后，会发生节点替换。且在节点重启和替换之后，在 [npd-node-replace-deployment.yaml](https://github.com/normalzzz/npd-node-replace/blob/main/deploy/npd-node-replace-deployment.yaml) 中配置的 SNS topic 会受到邮件提醒，通知节点发生过的历史问题。
+[v2 完整使用说明](./Readme-v2.md) · [多节点组策略示例](./examples/toleranceconfig-sample.yaml) · [NPD 事件列表](./npd-events-summary.md) · [Prometheus 指标](./Readme-v2.md#prometheus-metrics) · [项目免责声明](./DISCLAIMER.md)
+
+## 从 v1 迁移
+
+v1 使用 ConfigMap 配置事件次数阈值。升级到 v2 时，需要将这些规则转换成 `ToleranceConfig` 中的事件分数和处理策略。[版本差异](./docs/v1-vs-v2.md) · [升级步骤](./Readme-v2.md#从-v1-升级到-v2)
