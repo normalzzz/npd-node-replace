@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +26,99 @@ import (
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestReplaceRequiresMatchingPolicy(t *testing.T) {
+	tests := []struct {
+		name       string
+		group      string
+		status     nodeIssueReportv1alpha1.NodeStatus
+		allow      bool
+		dryRun     bool
+		snsErr     error
+		wantReason string
+		wantAction nodeIssueReportv1alpha1.Action
+		wantPhase  nodeIssueReportv1alpha1.Phase
+	}{
+		{
+			name: "unmatched NotReady", group: "other", allow: true,
+			status: nodeIssueReportv1alpha1.NodeNotReadyStatus, wantReason: "no-matching-tolerance-config",
+			wantAction: nodeIssueReportv1alpha1.None, wantPhase: nodeIssueReportv1alpha1.PhaseNone,
+		},
+		{
+			name: "unmatched Unknown", group: "other", allow: true,
+			status: nodeIssueReportv1alpha1.NodeUnknownStatus, wantReason: "no-matching-tolerance-config",
+			wantAction: nodeIssueReportv1alpha1.None, wantPhase: nodeIssueReportv1alpha1.PhaseNone,
+		},
+		{
+			name: "matched and disabled", group: "target", allow: false,
+			status: nodeIssueReportv1alpha1.NodeNotReadyStatus, wantReason: "not-allowed",
+			wantAction: nodeIssueReportv1alpha1.None, wantPhase: nodeIssueReportv1alpha1.PhaseNone,
+		},
+		{
+			name: "matched and allowed", group: "target", allow: true,
+			status:     nodeIssueReportv1alpha1.NodeUnknownStatus,
+			wantAction: nodeIssueReportv1alpha1.Replace, wantPhase: nodeIssueReportv1alpha1.PhaseReplace,
+		},
+		{
+			name: "matched dry run", group: "target", allow: true, dryRun: true,
+			status: nodeIssueReportv1alpha1.NodeNotReadyStatus, wantReason: "dry-run-replace",
+			wantAction: nodeIssueReportv1alpha1.None, wantPhase: nodeIssueReportv1alpha1.PhaseNone,
+		},
+		{
+			name: "unmatched SNS failure", group: "other", allow: true, snsErr: errors.New("SNS unavailable"),
+			status: nodeIssueReportv1alpha1.NodeUnknownStatus, wantReason: "no-matching-tolerance-config",
+			wantAction: nodeIssueReportv1alpha1.Replace, wantPhase: nodeIssueReportv1alpha1.PhaseNone,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ready := corev1.ConditionFalse
+			if tt.status == nodeIssueReportv1alpha1.NodeUnknownStatus {
+				ready = corev1.ConditionUnknown
+			}
+			node := newTestNode("node-1", map[string]string{"group": tt.group}, []corev1.NodeCondition{readyCondition(ready)}, nil)
+			nir := (&NodeController{}).constructNodeIssueReportForNode(node)
+			nir.Spec.Action = nodeIssueReportv1alpha1.Replace
+			client := nirfake.NewSimpleClientset(nir)
+			awsOperator := &mockAwsOperator{snsErr: tt.snsErr}
+			config := &nodeIssueReportv1alpha1.ToleranceConfig{}
+			config.Spec.Configs = []nodeIssueReportv1alpha1.ToleranceConfigEntry{{
+				NodeLabel: "group=target", AllowOperation: tt.allow, DryRun: tt.dryRun,
+			}}
+			ctrl := &NIRController{
+				nodeIssueReportClient: client,
+				nodeIssueReportLister: &fakeNodeIssueReportLister{nirs: []*nodeIssueReportv1alpha1.NodeIssueReport{nir}},
+				nodelister:            &fakeNodeLister{nodes: []*corev1.Node{node}},
+				toleranceConfigLister: &fakeToleranceConfigLister{configs: []*nodeIssueReportv1alpha1.ToleranceConfig{config}},
+				awsOperator:           awsOperator,
+				queue:                 workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
+				logger:                *log.WithField("component", "test"),
+			}
+			defer ctrl.queue.ShutDown()
+			key := nir.Namespace + "/" + nir.Name
+			ctrl.queue.Add(key)
+			ctrl.processNextItem()
+			got, err := client.NodeissuereporterV1alpha1().NodeIssueReports(nir.Namespace).Get(context.Background(), nir.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Spec.NodeStatus != tt.status || got.Spec.Action != tt.wantAction || got.Spec.Phase != tt.wantPhase {
+				t.Fatalf("unexpected report after dispatch: %+v", got.Spec)
+			}
+			calls := awsOperator.snsNotifyCalls
+			if tt.wantReason == "" {
+				if len(calls) != 0 {
+					t.Fatalf("unexpected notification: %v", calls)
+				}
+			} else if len(calls) != 1 || calls[0].Reason != tt.wantReason || calls[0].NIR.Spec.NodeStatus != tt.status {
+				t.Fatalf("expected %s notification for %s, got %v", tt.wantReason, tt.status, calls)
+			}
+			if tt.snsErr != nil && ctrl.queue.NumRequeues(key) == 0 {
+				t.Fatal("expected a retry after SNS failure")
+			}
+		})
+	}
+}
 
 func TestReplaceSkipsRecreatedNode(t *testing.T) {
 	original := newTestNode("node-1", nil, nil, nil)

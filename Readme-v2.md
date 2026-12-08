@@ -38,7 +38,7 @@ v1 与 v2 版本详细对比请参见 [v1 vs v2 对比文档](./docs/v1-vs-v2.md
 2. 将事件记录在 NodeIssueReport 自定义资源中，并基于 ToleranceConfig 配置的积分桶进行分数累加
 3. 积分桶打满时，根据配置执行 reboot、replace 或 paging 操作
 4. 支持 escalation：首次操作后 cooldown 窗口内再次打满积分桶，自动升级操作
-5. 监控节点状态，NotReady/Unknown 状态持续超过 grace time 后执行节点替换
+5. 记录节点的 NotReady/Unknown 状态变更，宽限期后复查，并根据匹配的 ToleranceConfig 决定是否自动替换
 6. 通过 SNS 通知管理员节点问题和操作结果
 
 ## 重要（使用之前请重点阅读）
@@ -218,9 +218,10 @@ NPD 事件 → EventController 记录事件到 NIR → 根据 eventWindow 和 la
 ## Node Controller（节点状态监控）
 
 1. 当节点状态从 Ready 转变为 Unknown 或 NotReady 时，Node Controller 捕获状态变化
-2. 使用 delay workqueue 引入 double check 机制：在 grace time（默认 3 分钟，可配置）后再次检查节点状态
-3. 如果节点恢复 Ready，消除记录；如果仍为 NotReady/Unknown，执行节点替换
-4. 自动过滤 Karpenter 和 Fargate 节点
+2. 为节点创建或更新 NodeIssueReport，在宽限期后复查。v2 Helm Chart 默认等待 5 分钟，未设置环境变量时程序默认等待 3 分钟。
+3. 复查时已恢复 Ready 的节点结束本次检查。如果仍为 NotReady/Unknown，且没有正在执行的操作，则按当前节点标签查找 ToleranceConfig。
+4. 未匹配或匹配项设置了 `allowOperation: false` 时，保留 NodeIssueReport 并通过 SNS 告警。匹配且设置了 `allowOperation: true` 时，按该项的 `dryRun` 和 `maxConcurrentActions` 决定是否启动替换。
+5. 自动过滤 Karpenter 和 Fargate 节点
 
 ## 部署
 
@@ -401,6 +402,7 @@ Prometheus scrape 配置示例：
 | 节点被 replace | `[npd-node-replace] Node REPLACED due to persistent issues` |
 | Paging（仅通知） | `[npd-node-replace] Node issues detected - admin notification (paging)` |
 | allowOperation=false | `[npd-node-replace] Node issues detected - auto-action disabled, notify only` |
+| 未匹配 ToleranceConfig | `[npd-node-replace] No matching ToleranceConfig - notify only` |
 | Cooldown 过期清理 | `[npd-node-replace] Node issue report cleanup - cooldown expired, no escalation triggered` |
 | Escalation paging | `[npd-node-replace] ESCALATION - repeated issues after action, admin notification` |
 | 并发限制等待 | `[npd-node-replace] Action DELAYED - max concurrent actions reached, waiting for capacity` |
@@ -448,4 +450,4 @@ kubectl delete configmap <release>-tolerance-config -n <namespace>
 5. 更新组件镜像版本
 6. 旧的 tolerance ConfigMap 不再需要，可以删除
 
-注意：v2 版本不再使用节点标签 `npd-node-replace-enabled=true` 作为白名单机制，改为通过 ToleranceConfig 中的 `allowOperation` 字段控制。未匹配到任何 ToleranceConfig 规则的节点不会被处理。
+v2 通过 ToleranceConfig 的 `nodeLabel` 匹配节点，并用 `allowOperation` 控制自动操作权限。未匹配的节点在复查时仍为 NotReady/Unknown，会保留异常记录并发送 SNS 告警。

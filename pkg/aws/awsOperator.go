@@ -100,6 +100,38 @@ func (a *AwsOperator) GetASGId(instanceid string) (string, error) {
 	//return ""
 }
 
+func buildSNSSubject(reason string) string {
+	switch reason {
+	case "reboot-started":
+		return "[npd-node-replace] Node reboot started due to persistent issues"
+	case "reboot-completed":
+		return "[npd-node-replace] Node reboot completed"
+	case "reboot":
+		// Kept for compatibility with callers outside the v2 reboot state machine.
+		return "[npd-node-replace] Node REBOOTED due to persistent issues"
+	case "replace":
+		return "[npd-node-replace] Node REPLACED due to persistent issues"
+	case "paging":
+		return "[npd-node-replace] Node issues detected - admin notification (paging)"
+	case "no-matching-tolerance-config":
+		return "[npd-node-replace] No matching ToleranceConfig - notify only"
+	case "not-allowed":
+		return "[npd-node-replace] Node issues detected - auto-action disabled, notify only"
+	case "cooldown-expired":
+		return "[npd-node-replace] Node issue report cleanup - cooldown expired, no escalation triggered"
+	case "escalate-paging":
+		return "[npd-node-replace] ESCALATION - repeated issues after action, admin notification"
+	case "concurrency-blocked":
+		return "[npd-node-replace] Action DELAYED - max concurrent actions reached, waiting for capacity"
+	default:
+		if strings.HasPrefix(reason, "dry-run-") {
+			action := strings.TrimPrefix(reason, "dry-run-")
+			return fmt.Sprintf("[npd-node-replace] DRY-RUN: would execute %s, but dry-run mode is enabled", action)
+		}
+		return fmt.Sprintf("[npd-node-replace] Node issue notification (%s)", reason)
+	}
+}
+
 func (a *AwsOperator) SNSNotify(nodeissuereport nodeIssueReportv1alpha1.NodeIssueReport, reason string) error {
 	snstopic := os.Getenv("SNS_TOPIC_ARN")
 	action := nodeissuereport.Spec.Action
@@ -115,35 +147,7 @@ func (a *AwsOperator) SNSNotify(nodeissuereport nodeIssueReportv1alpha1.NodeIssu
 		return err
 	}
 
-	var snsSubject string
-	switch reason {
-	case "reboot-started":
-		snsSubject = "[npd-node-replace] Node reboot started due to persistent issues"
-	case "reboot-completed":
-		snsSubject = "[npd-node-replace] Node reboot completed"
-	case "reboot":
-		// Kept for compatibility with callers outside the v2 reboot state machine.
-		snsSubject = "[npd-node-replace] Node REBOOTED due to persistent issues"
-	case "replace":
-		snsSubject = "[npd-node-replace] Node REPLACED due to persistent issues"
-	case "paging":
-		snsSubject = "[npd-node-replace] Node issues detected - admin notification (paging)"
-	case "not-allowed":
-		snsSubject = "[npd-node-replace] Node issues detected - auto-action disabled, notify only"
-	case "cooldown-expired":
-		snsSubject = "[npd-node-replace] Node issue report cleanup - cooldown expired, no escalation triggered"
-	case "escalate-paging":
-		snsSubject = "[npd-node-replace] ESCALATION - repeated issues after action, admin notification"
-	case "concurrency-blocked":
-		snsSubject = "[npd-node-replace] Action DELAYED - max concurrent actions reached, waiting for capacity"
-	default:
-		if strings.HasPrefix(reason, "dry-run-") {
-			action := strings.TrimPrefix(reason, "dry-run-")
-			snsSubject = fmt.Sprintf("[npd-node-replace] DRY-RUN: would execute %s, but dry-run mode is enabled", action)
-		} else {
-			snsSubject = fmt.Sprintf("[npd-node-replace] Node issue notification (%s)", reason)
-		}
-	}
+	snsSubject := buildSNSSubject(reason)
 
 	nodeissuereportmessage := fmt.Sprintf(`
 NodeName: %s

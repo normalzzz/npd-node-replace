@@ -90,7 +90,7 @@ kubectl label nodes <node-name> npd-node-replace-enabled=true
 - `allowOperation: true` → 允许执行操作
 - `allowOperation: false` → 仅通知管理员
 
-未匹配到任何 ToleranceConfig 规则的节点完全不被处理（不创建 NIR、不计分、不通知）。
+未匹配规则时，NPD 事件不计分。节点状态监控仍记录 Ready 状态变化，复查时仍为 NotReady/Unknown 的节点会保留 NIR 并发送 SNS 告警。
 
 ## NodeIssueReport 生命周期对比
 
