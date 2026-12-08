@@ -23,6 +23,17 @@ entries:
     version: 0.1.2
   npd-node-replace-v2:
   - apiVersion: v2
+    appVersion: v2.0.4
+    created: "2026-12-08T06:00:20.385755162Z"
+    description: Node auto-repair for Amazon EKS with score-bucket tolerance, escalation,
+      and per-node-type policies
+    digest: ce4aded973df50596f26fe0fe42d9dcb904fc7772f7fc2ddec923a60765c62c0
+    name: npd-node-replace-v2
+    type: application
+    urls:
+    - https://github.com/normalzzz/npd-node-replace/releases/download/npd-node-replace-v2-2.0.4/npd-node-replace-v2-2.0.4.tgz
+    version: 2.0.4
+  - apiVersion: v2
     appVersion: v2.0.3
     created: "2026-11-24T11:18:11.742556715Z"
     description: Node auto-repair for Amazon EKS with score-bucket tolerance, escalation,
@@ -66,4 +77,4 @@ entries:
     urls:
     - https://github.com/normalzzz/npd-node-replace/releases/download/npd-node-replace-v2-2.0.0/npd-node-replace-v2-2.0.0.tgz
     version: 2.0.0
-generated: "2026-11-24T11:18:11.742577053Z"
+generated: "2026-12-08T06:00:20.385781572Z"
