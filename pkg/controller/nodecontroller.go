@@ -80,33 +80,36 @@ func reportMatchesNode(nir *nodeIssueReportv1alpha1.NodeIssueReport, node *corev
 
 func (c *NodeController) constructNodeIssueReportForNode(node *corev1.Node) *nodeIssueReportv1alpha1.NodeIssueReport {
 	nodeproblem := make(map[string]nodeIssueReportv1alpha1.ProblemRecord)
+	status, _ := c.checknodestatus(node)
 
 	return &nodeIssueReportv1alpha1.NodeIssueReport{
 		ObjectMeta: nodeReportMetadata(node, "default"),
 		Spec: nodeIssueReportv1alpha1.NodeIssueReportSpec{
 			NodeName:     node.Name,
 			NodeProblems: nodeproblem,
-			NodeStatus:   nodeIssueReportv1alpha1.NodeNotReadyStatus,
+			NodeStatus:   reportNodeStatus(status),
 			Action:       nodeIssueReportv1alpha1.None,
 			Phase:        nodeIssueReportv1alpha1.PhaseNone,
 		},
 	}
 }
 
+func reportNodeStatus(status corev1.ConditionStatus) nodeIssueReportv1alpha1.NodeStatus {
+	switch status {
+	case corev1.ConditionTrue:
+		return nodeIssueReportv1alpha1.NodeReadyStatus
+	case corev1.ConditionFalse:
+		return nodeIssueReportv1alpha1.NodeNotReadyStatus
+	default:
+		return nodeIssueReportv1alpha1.NodeUnknownStatus
+	}
+}
+
 func (c *NodeController) updateNodeIssueReport(nir *nodeIssueReportv1alpha1.NodeIssueReport, nodeobj *corev1.Node) error {
 	// Informer lister results are shared cache objects. Always mutate a copy.
 	nir = nir.DeepCopy()
-	nodestatus, _ := c.checknodestatus(nodeobj)
-
-	switch nodestatus {
-	case corev1.ConditionUnknown:
-		nir.Spec.NodeStatus = nodeIssueReportv1alpha1.NodeUnknownStatus
-	case corev1.ConditionFalse:
-		nir.Spec.NodeStatus = nodeIssueReportv1alpha1.NodeNotReadyStatus
-	default:
-		nir.Spec.NodeStatus = nodeIssueReportv1alpha1.NodeReadyStatus
-	}
-	// nir.Spec.NodeStatus = nodeIssueReportv1alpha1.NodeNotReadyStatus
+	status, _ := c.checknodestatus(nodeobj)
+	nir.Spec.NodeStatus = reportNodeStatus(status)
 
 	_, err := c.nirclient.NodeissuereporterV1alpha1().NodeIssueReports("default").Update(context.Background(), nir, metav1.UpdateOptions{})
 	if err != nil {
@@ -247,7 +250,7 @@ func (c *NodeController) processNextItemDelayqueue() bool {
 	}
 
 	if status, _ := c.checknodestatus(nodeobj); status != corev1.ConditionTrue {
-		c.logger.Warnln("Node", nodeobj.Name, "failed the second time status check, update the node issue report resource to perform node replace action", time.Now())
+		c.logger.Warnf("Node %s is still unhealthy at the grace-period check (Ready=%s)", nodeobj.Name, status)
 		// Don't override action if NIR is already in an active phase (e.g. reboot in progress)
 		if nodeissuereport.Spec.Phase != nodeIssueReportv1alpha1.PhaseNone {
 			c.logger.Infof("Node %s NIR is already in active phase %s, skip setting replace action", nodeobj.Name, nodeissuereport.Spec.Phase)
@@ -255,11 +258,7 @@ func (c *NodeController) processNextItemDelayqueue() bool {
 		}
 		nodeissuereport = nodeissuereport.DeepCopy()
 
-		if status, _ := c.checknodestatus(nodeobj); status == corev1.ConditionUnknown {
-			c.logger.Infoln("Node", nodeobj.Name, "status is unknown, set force replace action directly")
-			nodeissuereport.Spec.NodeStatus = nodeIssueReportv1alpha1.NodeUnknownStatus
-		}
-
+		nodeissuereport.Spec.NodeStatus = reportNodeStatus(status)
 		nodeissuereport.Spec.Action = nodeIssueReportv1alpha1.Replace
 		_, err = c.nirclient.NodeissuereporterV1alpha1().NodeIssueReports("default").Update(context.Background(), nodeissuereport, metav1.UpdateOptions{})
 		if err != nil {

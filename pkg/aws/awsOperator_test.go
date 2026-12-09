@@ -1,58 +1,11 @@
 package awspkg
 
 import (
-	"fmt"
 	"strings"
 	"testing"
-
-	nodeIssueReportv1alpha1 "xingzhan-node-autoreplace/pkg/apis/nodeIssueReport/v1alpha1"
-
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// buildSNSSubject replicates the subject construction logic from SNSNotify
-// for testing purposes. This mirrors the switch-case logic exactly.
-func buildSNSSubject(reason string) string {
-	switch reason {
-	case "reboot-started":
-		return "[npd-node-replace] Node reboot started due to persistent issues"
-	case "reboot-completed":
-		return "[npd-node-replace] Node reboot completed"
-	case "reboot":
-		return "[npd-node-replace] Node REBOOTED due to persistent issues"
-	case "replace":
-		return "[npd-node-replace] Node REPLACED due to persistent issues"
-	case "paging":
-		return "[npd-node-replace] Node issues detected - admin notification (paging)"
-	case "not-allowed":
-		return "[npd-node-replace] Node issues detected - auto-action disabled, notify only"
-	case "cooldown-expired":
-		return "[npd-node-replace] Node issue report cleanup - cooldown expired, no escalation triggered"
-	case "escalate-paging":
-		return "[npd-node-replace] ESCALATION - repeated issues after action, admin notification"
-	case "concurrency-blocked":
-		return "[npd-node-replace] Action DELAYED - max concurrent actions reached, waiting for capacity"
-	default:
-		if strings.HasPrefix(reason, "dry-run-") {
-			action := strings.TrimPrefix(reason, "dry-run-")
-			return fmt.Sprintf("[npd-node-replace] DRY-RUN: would execute %s, but dry-run mode is enabled", action)
-		}
-		return fmt.Sprintf("[npd-node-replace] Node issue notification (%s)", reason)
-	}
-}
-
 func TestSNSSubjectConstruction(t *testing.T) {
-	// This tests the subject construction logic that is part of SNSNotify.
-	// We replicate the switch-case here and verify it matches the expected patterns.
-	// The actual SNSNotify function uses the same logic internally.
-
-	_ = nodeIssueReportv1alpha1.NodeIssueReport{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-nir"},
-		Spec: nodeIssueReportv1alpha1.NodeIssueReportSpec{
-			NodeName: "test-node",
-		},
-	}
-
 	tests := []struct {
 		name         string
 		reason       string
@@ -87,6 +40,11 @@ func TestSNSSubjectConstruction(t *testing.T) {
 			name:         "reason dry-run-reboot produces subject containing DRY-RUN and reboot",
 			reason:       "dry-run-reboot",
 			wantContains: []string{"DRY-RUN", "reboot"},
+		},
+		{
+			name:         "unmatched policy produces notify-only subject",
+			reason:       "no-matching-tolerance-config",
+			wantContains: []string{"No matching ToleranceConfig", "notify only"},
 		},
 		{
 			name:         "reason not-allowed produces subject containing auto-action disabled",

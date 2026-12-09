@@ -723,10 +723,13 @@ func (n *NIRController) processNextItem() bool {
 			return true
 		}
 
-		// Check allowOperation (only if toleranceEntry exists)
-		if toleranceEntry != nil && !toleranceEntry.AllowOperation {
-			n.logger.Infoln("ToleranceConfig.allowOperation is false for node:", nodename, ", only notify admin, skip action")
-			if err := n.awsOperator.SNSNotify(*nodeIssueReport, "not-allowed"); err != nil {
+		if toleranceEntry == nil || !toleranceEntry.AllowOperation {
+			reason := "not-allowed"
+			if toleranceEntry == nil {
+				reason = "no-matching-tolerance-config"
+			}
+			n.logger.Warnf("Skipping %s for node %s (%s): %s", nodeIssueReport.Spec.Action, nodename, nodeIssueReport.Spec.NodeStatus, reason)
+			if err := n.awsOperator.SNSNotify(*nodeIssueReport, reason); err != nil {
 				n.logger.Error("[node problem detected, skip node] failed to notify admin", err)
 				n.queue.AddRateLimited(key)
 				return true
@@ -747,14 +750,13 @@ func (n *NIRController) processNextItem() bool {
 			// Use the NIR's own Action value (set by NodeController or score bucket overflow).
 			// Only override with ToleranceConfig when escalated.
 			action := nodeIssueReport.Spec.Action
-			if nodeIssueReport.Spec.Escalated && toleranceEntry != nil {
+			if nodeIssueReport.Spec.Escalated {
 				action = nodeIssueReportv1alpha1.Action(toleranceEntry.EscalateOperation)
 				n.logger.Infoln("[escalation] escalating action to:", action, "for node:", nodename)
 			}
 			n.logger.Infof("[action dispatch] node %s, action=%s, escalated=%v", nodename, action, nodeIssueReport.Spec.Escalated)
 
-			// Dry-run check (only if toleranceEntry exists)
-			if toleranceEntry != nil && n.isDryRun(toleranceEntry, nodeIssueReport, string(action)) {
+			if n.isDryRun(toleranceEntry, nodeIssueReport, string(action)) {
 				nodeIssueReport.Spec.Phase = nodeIssueReportv1alpha1.PhaseNone
 				nodeIssueReport.Spec.Action = nodeIssueReportv1alpha1.None
 				nodeIssueReport.Spec.LastUpdateTime = metav1.Now()
@@ -764,8 +766,7 @@ func (n *NIRController) processNextItem() bool {
 				return true
 			}
 
-			// Concurrency check (only if toleranceEntry exists)
-			if toleranceEntry != nil && toleranceEntry.MaxConcurrentActions > 0 {
+			if toleranceEntry.MaxConcurrentActions > 0 {
 				activeCount := n.countActiveActionsForEntry(toleranceEntry)
 				if activeCount >= toleranceEntry.MaxConcurrentActions {
 					n.logger.Infof("[concurrency] max concurrent actions reached for entry %s (%d/%d), requeueing node %s",

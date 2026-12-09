@@ -247,6 +247,8 @@ eventScores:
 
 ### TC-4.2 NodeController 触发 replace（节点 Unknown）
 
+**前置条件**：节点匹配 `allowOperation: true` 的规则，关闭 dry-run，并有可用的并发名额。
+
 **步骤**：
 1. SSH 到目标节点，停止 kubelet：`sudo systemctl stop kubelet`
 2. 等待节点变为 Unknown
@@ -442,6 +444,8 @@ maxConcurrentActions: 1
 
 ### TC-10.1 节点 NotReady → double check → replace
 
+**前置条件**：节点匹配 `allowOperation: true` 的规则，关闭 dry-run，并有可用的并发名额。
+
 **步骤**：
 1. 停止目标节点的 kubelet
 2. 等待节点变为 NotReady
@@ -475,6 +479,14 @@ maxConcurrentActions: 1
 
 **预期结果**：
 - 日志显示 `Node xxx is a Fargate node, skip it`
+
+### TC-10.5 未匹配策略的节点持续异常
+
+在没有匹配 ToleranceConfig 的 ASG 节点上，分别验证 Ready 从 True 变为 False 和 Unknown，且宽限期结束时仍为该状态。
+
+- SNS 告警主题为 `[npd-node-replace] No matching ToleranceConfig - notify only`，正文包含节点名和复查状态。
+- 告警成功后，NodeIssueReport 保留复查状态，`action=none`，`phase=phasenone`。
+- 原实例仍在 ASG 中。
 
 ---
 
